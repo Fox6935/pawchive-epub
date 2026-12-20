@@ -1,5 +1,5 @@
 import "./siteConfig.js";
-import { fetchImage } from "./requests.js";
+import { fetchImage } from "./EpubGenerator.js";
 
 // Chrome caps each extension message at 64 MiB, including JSON encoding.
 const IMAGE_CHUNK_SIZE = 16 * 1024 * 1024;

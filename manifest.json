@@ -38,7 +38,6 @@
     {
       "resources": [
         "EpubGenerator.js",
-        "requests.js",
         "completionDialog.js",
         "libs/jszip.min.js"
       ],

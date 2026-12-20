@@ -74,10 +74,6 @@
     if (!URL.canParse(source, site.siteOrigin)) return null;
     const url = new URL(source, site.siteOrigin);
     if (!["http:", "https:"].includes(url.protocol)) return null;
-    if (url.hostname === "img." + site.hostname && url.pathname.startsWith("/thumbnail/data/")) {
-      url.hostname = site.hostname;
-      url.pathname = url.pathname.slice("/thumbnail".length);
-    }
     if (url.hostname === site.hostname) {
       if (/^\/[\da-f]{2,3}\/[\da-f]{2}\/[\da-f]{64}\./i.test(url.pathname)) {
         url.pathname = "/data" + url.pathname;
@@ -90,15 +86,15 @@
     return url.href;
   }
 
-  function attachmentUrl(siteKey, attachment) {
+  function attachmentUrl(siteKey, value, server) {
     const site = get(siteKey);
-    let source = String(attachment?.temp_url || attachment?.path || "").trim();
+    let source = String(value || "").trim();
     if (!source) return null;
 
     // API paths omit /data. Page links and temporary URLs already point to the file.
     if (!/^(?:[a-z][\w+.-]*:|\/\/)/i.test(source)) {
       const path = source.replace(/\\/g, "/").replace(/^\/?(?:data\/)?/i, "");
-      const origin = attachment.server || site.siteOrigin;
+      const origin = server || site.siteOrigin;
       if (!URL.canParse("/data/" + path, origin)) return null;
       source = new URL("/data/" + path, origin).href;
     }
@@ -106,16 +102,26 @@
     return site.fileUrlPattern.test(href) ? href : null;
   }
 
-  function previewUrl(siteKey, source) {
+  function imageSource(siteKey, source) {
     const site = get(siteKey);
-    if (!site.fileUrlPattern.test(source)) return null;
-    const match = new URL(source).pathname.match(
+    if (!site.fileUrlPattern.test(source)) return { key: source, url: source };
+
+    const url = new URL(source);
+    let preview;
+    if (url.hostname === "img." + site.hostname) {
+      preview = source;
+      url.hostname = siteKey === "pawchive" ? "file.pawchive.pw" : site.hostname;
+      url.pathname = url.pathname.slice("/thumbnail".length);
+    }
+
+    // Mirrors and thumbnails may use different folders for the same hashed file.
+    const match = url.pathname.match(
       /^\/data\/[\da-f]{2,3}\/[\da-f]{2}\/([\da-f]{64}\.[a-z0-9]+)$/i
     );
-    if (!match) return null;
-    // Preview folders always use two pairs of hash digits, even on Pawchive's new servers.
+    if (!match) return { key: url.pathname, url: url.href, preview };
     const file = match[1];
-    return `https://img.${site.hostname}/thumbnail/data/${file.slice(0, 2)}/${file.slice(2, 4)}/${file}`;
+    preview ||= `https://img.${site.hostname}/thumbnail/data/${file.slice(0, 2)}/${file.slice(2, 4)}/${file}`;
+    return { key: file, url: url.href, preview };
   }
 
   global.ExtensionSites = Object.freeze({
@@ -126,6 +132,6 @@
     postListUrls,
     normalizeAssetUrl,
     attachmentUrl,
-    previewUrl
+    imageSource
   });
 })(globalThis);

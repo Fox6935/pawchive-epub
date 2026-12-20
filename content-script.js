@@ -98,7 +98,9 @@ function scrapePostAttachments() {
       file.textContent.trim().replace(/^Download\s+/i, "") ||
       url.pathname.split("/").pop()
     );
-    attachments.push({ name, path: url.href });
+    const img = file.querySelector("img");
+    const preview = img?.getAttribute("data-src") || img?.getAttribute("src");
+    attachments.push({ name, path: url.href, preview });
   }
 
   return attachments;

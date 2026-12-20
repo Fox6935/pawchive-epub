@@ -83,13 +83,18 @@ function decodeAttachmentName(value) {
 
 function scrapePostAttachments() {
   const files = document.querySelectorAll(
-    ".post__files a[href], .post__files img:not(a img), a.post__attachment-link[href]"
+    ".post__files a[href], .post__files img:not(a[href] img), a.post__attachment-link[href]"
   );
   const attachments = [];
 
   for (const file of files) {
-    const source = file.getAttribute("href") || file.getAttribute("data-src") || file.getAttribute("src");
-    if (!source || !URL.canParse(source, window.location.href)) continue;
+    const img = file.matches("img") ? file : file.querySelector("img");
+    const lazySrc = img?.getAttribute("data-src");
+    const src = img?.getAttribute("src");
+    const source = [file.getAttribute("href"), lazySrc, src].find(
+      value => value && URL.canParse(value, window.location.href)
+    );
+    if (!source) continue;
     const url = new URL(source, window.location.href);
 
     const name = decodeAttachmentName(
@@ -98,9 +103,7 @@ function scrapePostAttachments() {
       file.textContent.trim().replace(/^Download\s+/i, "") ||
       url.pathname.split("/").pop()
     );
-    const img = file.querySelector("img");
-    const preview = img?.getAttribute("data-src") || img?.getAttribute("src");
-    attachments.push({ name, path: url.href, preview });
+    attachments.push({ name, path: url.href, lazySrc, src });
   }
 
   return attachments;

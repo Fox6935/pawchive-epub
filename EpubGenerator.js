@@ -273,15 +273,6 @@ export function sanitizeDownloadFilename(filename, fallback = "kemono-ebook.epub
   return `${basename}${extension}`;
 }
 
-function sanitizeArchiveFilename(filename, fallback = "asset") {
-  const sanitized = String(filename || "")
-    .replace(/[\u0000-\u001F\u007F\/\\?%*:|"<>]/g, "_")
-    .replace(/__+/g, "_")
-    .trim()
-    .replace(/[. ]+$/g, "");
-  return truncateCodePoints(sanitized || fallback, 160);
-}
-
 function sanitizeBasenameForXhtmlStrict(basename) {
   if (!basename) return "chapter";
   let name = String(basename);
@@ -333,10 +324,8 @@ const EPUB_ALLOWED_TAGS = new Set([
   "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u",
   "ul", "var", "wbr"
 ]);
-const EPUB_REMOVE_WITH_CONTENT = new Set([
-  "base", "canvas", "embed", "iframe", "link", "math", "meta", "object",
-  "script", "style", "svg", "template"
-]);
+const EPUB_REMOVE_WITH_CONTENT =
+  ".ad-container, base, canvas, embed, iframe, link, math, meta, object, script, style, svg, template";
 const EPUB_GLOBAL_ATTRIBUTES = new Set(["class", "dir", "id", "lang", "title"]);
 const EPUB_TAG_ATTRIBUTES = {
   a: new Set(["href"]),
@@ -344,7 +333,7 @@ const EPUB_TAG_ATTRIBUTES = {
   col: new Set(["span"]),
   colgroup: new Set(["span"]),
   del: new Set(["cite", "datetime"]),
-  img: new Set(["alt", "height", "src", "title", "width"]),
+  img: new Set(["alt", "height", "title", "width"]),
   ins: new Set(["cite", "datetime"]),
   ol: new Set(["reversed", "start", "type"]),
   q: new Set(["cite"]),
@@ -374,6 +363,7 @@ function sanitizeLink(value, siteOrigin) {
 
 export function sanitizePostDocument(doc, siteKey) {
   const site = ExtensionSites.get(siteKey);
+  doc.querySelectorAll(EPUB_REMOVE_WITH_CONTENT).forEach(element => element.remove());
   const comments = [];
   const commentWalker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_COMMENT);
   while (commentWalker.nextNode()) comments.push(commentWalker.currentNode);
@@ -384,17 +374,12 @@ export function sanitizePostDocument(doc, siteKey) {
     if (!element.parentNode) continue;
     const tag = element.localName.toLowerCase();
 
-    if (EPUB_REMOVE_WITH_CONTENT.has(tag)) {
-      element.remove();
-      continue;
-    }
     if (!EPUB_ALLOWED_TAGS.has(tag)) {
       unwrapElement(element);
       continue;
     }
 
     const tagAttributes = EPUB_TAG_ATTRIBUTES[tag] || new Set();
-    const lazySrc = tag === "img" && element.getAttribute("data-src");
     for (const attribute of Array.from(element.attributes)) {
       const name = attribute.name.toLowerCase();
       const allowed =
@@ -410,12 +395,6 @@ export function sanitizePostDocument(doc, siteKey) {
       const safeHref = sanitizeLink(element.getAttribute("href"), site.siteOrigin);
       if (safeHref) element.setAttribute("href", safeHref);
       else element.removeAttribute("href");
-    }
-    if (tag === "img") {
-      const safeSrc = ExtensionSites.normalizeAssetUrl(siteKey, lazySrc) ||
-        ExtensionSites.normalizeAssetUrl(siteKey, element.getAttribute("src"));
-      if (safeSrc) element.setAttribute("src", safeSrc);
-      else element.removeAttribute("src");
     }
   }
   return doc;
@@ -438,7 +417,7 @@ export class KemonoContentParser {
     this.signal = signal;
     this.remainingAssetBytes = MAX_TOTAL_ASSET_BYTES;
     this.previewImages = 0;
-    this.imagePaths = new Map();
+    this.images = new Map();
     this.imageAliases = new Map();
     this.postCache = new Map();
     this.domParser = new DOMParser(); 
@@ -455,15 +434,17 @@ export class KemonoContentParser {
     return image;
   }
 
-  async loadPostImage({ originals, preview }) {
-    // Try explicit file servers before the site's default route and thumbnails.
+  async loadPostImage({ originals, alternatives, previews, inferredPreview }) {
+    // Prefer working originals from any chapter, then previews supplied by the page.
     const priority = url => /^https:\/\/[nt]\d+\./.test(url) ? 0 : 1;
-    const urls = [...originals].sort((a, b) => priority(a) - priority(b));
-    if (preview) urls.push(preview);
+    const urls = new Set([...originals].sort((a, b) => priority(a) - priority(b)));
+    for (const url of alternatives) urls.add(url);
+    for (const url of previews) urls.add(url);
+    if (inferredPreview) urls.add(inferredPreview);
     for (const url of urls) {
       try {
         const image = await this.loadImage(url);
-        if (url === preview) this.previewImages++;
+        if (previews.has(url) || url === inferredPreview) this.previewImages++;
         return image;
       } catch (error) {
         if (error?.name === "AbortError") throw error;
@@ -550,39 +531,111 @@ export class KemonoContentParser {
     }
   }
 
-  async processPostImagesAndContent(postData) {
-    throwIfAborted(this.signal);
-    const rawHtml = postData.content || "";
-    const imagesToPackage = [];
-    const htmlForParsing = this.siteKey === "pawchive"
-      ? escapePawchiveUnknownTags(rawHtml)
-      : rawHtml;
+  preparePost({ id, title, content, file, attachments, previews }) {
+    const html = this.siteKey === "pawchive"
+      ? escapePawchiveUnknownTags(content)
+      : content || "";
+    const images = [];
+    const files = new Map();
+    const addImage = (urls, name, previewOnly = false) => {
+      const sources = [...new Set(urls.filter(Boolean))].map(
+        url => ExtensionSites.imageSource(this.siteKey, url)
+      );
+      const key = sources[0]?.key;
+      if (key?.startsWith("/f/")) {
+        const stable = sources.find(source => source.preview || source.thumbnail);
+        if (stable) this.imageAliases.set(key, stable.key);
+      }
+      images.push({ key, sources, name, previewOnly });
+    };
 
-    const doc = this.domParser.parseFromString(htmlForParsing, "text/html");
-    doc.querySelectorAll(".ad-container").forEach(element => element.remove());
+    // Keep only the URLs between passes. Large exports must not retain a DOM per chapter.
+    if (/<img\b/i.test(html)) {
+      const doc = this.domParser.parseFromString(html, "text/html");
+      doc.querySelectorAll(EPUB_REMOVE_WITH_CONTENT).forEach(element => element.remove());
+      for (const img of doc.body.querySelectorAll("img")) {
+        const href = ExtensionSites.normalizeAssetUrl(this.siteKey, img.closest("a[href]")?.getAttribute("href"));
+        const linked = this.site.fileUrlPattern.test(href) && isImageAttachment({ path: href });
+        addImage([
+          linked && href,
+          ExtensionSites.normalizeAssetUrl(this.siteKey, img.getAttribute("data-src")),
+          ExtensionSites.normalizeAssetUrl(this.siteKey, img.getAttribute("src"))
+        ]);
+      }
+    }
+
+    const candidates = [
+      ...(Array.isArray(previews) ? previews.filter(p => p?.type === "thumbnail") : []),
+      file,
+      ...(Array.isArray(attachments) ? attachments : [])
+    ];
+    for (const attachment of candidates) {
+      if (!attachment) continue;
+      const path = ExtensionSites.attachmentUrl(this.siteKey, attachment.path, attachment.server);
+      const signed = ExtensionSites.attachmentUrl(this.siteKey, attachment.temp_url);
+      const displayed = [attachment.lazySrc, attachment.src]
+        .map(value => ExtensionSites.normalizeAssetUrl(this.siteKey, value))
+        .filter(value => this.site.fileUrlPattern.test(value));
+      const url = signed || path || displayed[0];
+      if (!url) continue;
+      const pathname = new URL(url).pathname;
+      const name = String(attachment.name || "").trim() || pathname.split("/").pop();
+      if (isImageAttachment({ name, path: pathname }) || (signed && isImageAttachment({ path }))) {
+        addImage([signed, path, ...displayed], name, signed && attachment.preview_only);
+      } else if (!files.has(pathname)) {
+        files.set(pathname, { name, url });
+      }
+    }
+    return { id, title, html, images, files };
+  }
+
+  indexImages(posts) {
+    // A later chapter may supply a working original or identify a signed link by its hash.
+    for (const post of posts) {
+      post.images = post.images.map(item => {
+        const key = this.imageAliases.get(item.key) || item.key;
+        let image = this.images.get(key);
+        if (!image) {
+          image = { originals: new Set(), alternatives: new Set(), previews: new Set() };
+          this.images.set(key, image);
+        }
+        for (const source of item.sources) {
+          if (source.thumbnail) image.previews.add(source.url);
+          if ((this.imageAliases.get(source.key) || source.key) !== key) {
+            // A linked image can have a separate file for its visible child.
+            if (!source.thumbnail) image.alternatives.add(source.url);
+            continue;
+          }
+          image.inferredPreview ||= source.preview;
+          if (source !== item.sources[0] && (item.previewOnly || source.thumbnail)) continue;
+          if (!source.thumbnail) image.originals.add(source.url);
+          if (source.defaultUrl) image.originals.add(source.defaultUrl);
+        }
+        return { image, name: item.name };
+      });
+    }
+  }
+
+  renderPost(post) {
+    const doc = this.domParser.parseFromString(post.html, "text/html");
     sanitizePostDocument(doc, this.siteKey);
 
-    const images = this._collectImages(doc, postData);
-    let unavailableImages = 0;
-    for (const [key, image] of images) {
-      throwIfAborted(this.signal);
-      let localPath = this.imagePaths.get(key);
-      if (!localPath && key) {
-        const data = await this.loadPostImage(image);
-        if (data) {
-          const { base64, mimeType, extension } = data;
-          const fileNameInEpub = sanitizeArchiveFilename(
-            `inline_${postData.id}_${imagesToPackage.length}.${extension}`
-          );
-          localPath = `../Images/${fileNameInEpub}`;
-          imagesToPackage.push({ fileNameInEpub, base64, mimeType });
-          this.imagePaths.set(key, localPath);
-        }
-      }
+    const inline = doc.body.querySelectorAll("img");
+    const placements = new Map();
+    let index = 0;
+    for (const { image, name } of post.images) {
+      const img = name ? null : inline[index++];
+      if (!placements.has(image)) placements.set(image, { name, elements: [] });
+      if (img) placements.get(image).elements.push(img);
+    }
+    const extras = Array.from(placements.values()).filter(item => !item.elements.length);
+    this._appendAttachments(doc, [...extras, ...post.files.values()]);
 
-      for (const img of image.elements) {
-        if (localPath) {
-          img.setAttribute("src", localPath);
+    let unavailableImages = 0;
+    for (const [image, { elements }] of placements) {
+      for (const img of elements) {
+        if (image.localPath) {
+          img.setAttribute("src", image.localPath);
         } else {
           unavailableImages++;
           const alt = img.getAttribute("alt");
@@ -595,83 +648,13 @@ export class KemonoContentParser {
     }
 
     this._rewriteImageLinks(doc);
-
     let contentOut = "";
     for (const node of doc.body.childNodes) {
       contentOut += this.xmlSerializer.serializeToString(node);
     }
     contentOut = contentOut.replace(/ xmlns="http:\/\/www.w3.org\/1999\/xhtml"/g, "");
 
-    return { updatedHtml: contentOut, imagesToPackage, unavailableImages };
-  }
-
-  _collectImages(doc, { file, attachments, previews }) {
-    const sources = [];
-    const files = new Map();
-    const addImage = (url, fallback, { img, name, previewOnly }) => {
-      const source = ExtensionSites.imageSource(this.siteKey, url);
-      if (this.site.fileUrlPattern.test(fallback)) {
-        const alternate = ExtensionSites.imageSource(this.siteKey, fallback);
-        if (source.key.startsWith("/f/") && alternate.preview) {
-          this.imageAliases.set(source.key, alternate.key);
-          // An earlier chapter may have provided only the signed link.
-          const cached = this.imagePaths.get(source.key);
-          if (cached) this.imagePaths.set(alternate.key, cached);
-        }
-        if ((this.imageAliases.get(source.key) || source.key) === alternate.key) {
-          source.preview = alternate.preview || source.preview;
-          if (!previewOnly && alternate.url === fallback) source.alternate = alternate.url;
-        }
-      }
-      sources.push({ ...source, img, name });
-    };
-
-    for (const img of doc.querySelectorAll("img")) {
-      const src = img.getAttribute("src");
-      const href = img.closest("a[href]")?.getAttribute("href");
-      const linked = this.site.fileUrlPattern.test(href) && isImageAttachment({ path: href });
-      addImage(linked ? href : src, linked && src, { img });
-    }
-
-    const candidates = [
-      ...(Array.isArray(previews) ? previews.filter(p => p?.type === "thumbnail") : []),
-      file,
-      ...(Array.isArray(attachments) ? attachments : [])
-    ];
-    for (const attachment of candidates) {
-      if (!attachment) continue;
-      const path = ExtensionSites.attachmentUrl(this.siteKey, attachment.path, attachment.server);
-      const signed = ExtensionSites.attachmentUrl(this.siteKey, attachment.temp_url);
-      const url = signed || path;
-      if (!url) continue;
-      const pathname = new URL(url).pathname;
-      const name = String(attachment.name || "").trim() || pathname.split("/").pop();
-      if (isImageAttachment({ name, path: pathname })) {
-        const fallback = signed ? path : ExtensionSites.normalizeAssetUrl(this.siteKey, attachment.preview);
-        addImage(url, fallback, { name, previewOnly: attachment.preview_only });
-      } else if (!files.has(pathname)) {
-        files.set(pathname, { name, url });
-      }
-    }
-
-    // Group only after gathering every signed URL and its stable file identity.
-    const images = new Map();
-    for (const source of sources) {
-      const key = this.imageAliases.get(source.key) || source.key;
-      let image = images.get(key);
-      if (!image) {
-        image = { originals: new Set(), elements: [], name: source.name };
-        images.set(key, image);
-      }
-      if (source.img) image.elements.push(source.img);
-      if (source.url) image.originals.add(source.url);
-      if (source.alternate) image.originals.add(source.alternate);
-      image.preview ||= source.preview;
-    }
-
-    const extras = Array.from(images.values()).filter(image => !image.elements.length);
-    this._appendAttachments(doc, [...extras, ...files.values()]);
-    return images;
+    return { updatedHtml: contentOut, unavailableImages };
   }
 
   _appendAttachments(doc, attachments) {
@@ -722,7 +705,7 @@ export class KemonoContentParser {
     for (const link of doc.querySelectorAll("a[href]")) {
       const url = ExtensionSites.normalizeAssetUrl(this.siteKey, link.getAttribute("href"));
       const { key } = ExtensionSites.imageSource(this.siteKey, url);
-      const localPath = this.imagePaths.get(this.imageAliases.get(key) || key);
+      const localPath = this.images.get(this.imageAliases.get(key) || key)?.localPath;
       if (!localPath) continue;
       link.setAttribute("href", localPath);
       if (link.querySelector("img")) continue;
@@ -887,6 +870,7 @@ img { max-width: 100%; height: auto; }
   }
 
   const numPosts = selectedPostStubs.length;
+  const posts = [];
   const processedPosts = [];
   const skippedPosts = [];
   let totalContentCharacters = 0;
@@ -906,10 +890,10 @@ img { max-width: 100%; height: auto; }
     const stub = selectedPostStubs[i];
 
     if (i === 0 || i === numPosts - 1 || i % updateFrequency === 0) {
-      const percent = 15 + ((i / numPosts) * 70);
+      const percent = 15 + ((i / numPosts) * 25);
       progressCallback(
         percent,
-        `Processing: ${i + 1}/${numPosts} - ${String(stub.title || "Untitled").substring(0, 20)}…`
+        `Reading posts: ${i + 1}/${numPosts}`
       );
     }
 
@@ -932,24 +916,41 @@ img { max-width: 100%; height: auto; }
       );
     }
 
-    let processedPost;
     try {
-      processedPost = await parser.processPostImagesAndContent(post);
+      posts.push(parser.preparePost(post));
     } catch (error) {
       if (error?.name === "AbortError") throw error;
-      skippedPosts.push({
-        id: String(stub.id),
-        title: stub.title || `Post ${stub.id}`,
-        error: error.message
-      });
+      skippedPosts.push({ id: String(stub.id), title: post.title || `Post ${stub.id}`, error: error.message });
+    }
+  }
+
+  parser.postCache.clear();
+  parser.indexImages(posts);
+  const totalImages = parser.images.size;
+  let imageNumber = 0;
+  for (const image of parser.images.values()) {
+    throwIfAborted(signal);
+    if (parser.remainingAssetBytes <= 0) break;
+    imageNumber++;
+    progressCallback(40 + 45 * imageNumber / totalImages, `Processing image ${imageNumber} of ${totalImages}…`);
+    const data = await parser.loadPostImage(image);
+    if (data) image.localPath = packer.addImage(data);
+  }
+
+  progressCallback(85, "Building chapters…");
+  for (const [i, post] of posts.entries()) {
+    throwIfAborted(signal);
+    if (i % 10 === 0) await new Promise(r => setTimeout(r, 0));
+    let processedPost;
+    try {
+      processedPost = parser.renderPost(post);
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      skippedPosts.push({ id: String(post.id), title: post.title || `Post ${post.id}`, error: error.message });
       continue;
     }
-    const { updatedHtml, imagesToPackage } = processedPost;
+    const { updatedHtml } = processedPost;
     unavailableImages += processedPost.unavailableImages;
-
-    for (const imgInfo of imagesToPackage) {
-      packer.addImageToManifest(imgInfo);
-    }
 
     // --- ROBUST FILENAME GENERATION START ---
     let baseStrict = sanitizeBasenameForXhtmlStrict(post.title || `Chapter_${i}`);
@@ -969,7 +970,7 @@ img { max-width: 100%; height: auto; }
     
     processedPosts.push({ 
         title: post.title || "Untitled Post", 
-        id: stub.id,
+        id: post.id,
         filename: baseStrict 
     });
 
@@ -1009,20 +1010,12 @@ class EpubPacker {
     this.metadata = { language: "und", epubVersion: "3.0", ...metadata };
     this.oebps = this.zip.folder("OEBPS");
     this.textFolder = this.oebps.folder("Text");
-    this.imagesFolder = null;
     this.stylesFolder = this.oebps.folder("Styles");
     this.manifestItems = [];
     this.spineOrder = [];
     this.tocEntries = [];
     this.fileCounter = 0;
-    this.imageIdCounter = 0; 
-    this.usedImageIds = new Set();
-    this.usedImagePaths = new Set();
-  }
-
-  getImagesFolder() {
-    if (!this.imagesFolder) this.imagesFolder = this.oebps.folder("Images");
-    return this.imagesFolder;
+    this.imageIdCounter = 0;
   }
 
   addStylesheet(content) {
@@ -1030,14 +1023,18 @@ class EpubPacker {
       this.manifestItems.push({ id: "css", href: "Styles/stylesheet.css", mediaType: "text/css" });
   }
 
-  addImageFile(fileNameInEpub, base64) {
-    this.getImagesFolder().file(fileNameInEpub, base64, { base64: true });
+  addImage({ base64, mimeType, extension }) {
+    const id = `img-${this.imageIdCounter++}`;
+    const href = `Images/${id}.${extension}`;
+    this.oebps.file(href, base64, { base64: true });
+    this.manifestItems.push({ id, href, mediaType: mimeType });
+    return `../${href}`;
   }
 
   addCoverImage(base64, fileNameInEpub, mimeType) {
     const imageId = "cover-image";
     const imagePath = `Images/${fileNameInEpub}`;
-    this.addImageFile(fileNameInEpub, base64);
+    this.oebps.file(imagePath, base64, { base64: true });
     this.manifestItems.push({
       id: imageId,
       href: imagePath,
@@ -1052,19 +1049,6 @@ class EpubPacker {
     this.textFolder.file("cover.xhtml", coverXhtml);
     this.manifestItems.push({id: "cover-xhtml", href: "Text/cover.xhtml", mediaType: "application/xhtml+xml"});
     this.spineOrder.unshift("cover-xhtml");
-  }
-
-  addImageToManifest(imageInfo) {
-    const { base64, fileNameInEpub, mimeType } = imageInfo;
-    if (this.usedImagePaths.has(fileNameInEpub)) return;
-    this.addImageFile(fileNameInEpub, base64);
-    this.usedImagePaths.add(fileNameInEpub);
-    
-    let imageId = `img-${this.imageIdCounter++}`;
-    while (this.usedImageIds.has(imageId)) imageId = `img-${this.imageIdCounter++}`;
-    this.usedImageIds.add(imageId);
-    
-    this.manifestItems.push({ id: imageId, href: `Images/${fileNameInEpub}`, mediaType: mimeType });
   }
 
   addContainerXml(){

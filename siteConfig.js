@@ -107,21 +107,27 @@
     if (!site.fileUrlPattern.test(source)) return { key: source, url: source };
 
     const url = new URL(source);
-    let preview;
-    if (url.hostname === "img." + site.hostname) {
-      preview = source;
-      url.hostname = siteKey === "pawchive" ? "file.pawchive.pw" : site.hostname;
-      url.pathname = url.pathname.slice("/thumbnail".length);
-    }
+    const thumbnail = url.hostname === "img." + site.hostname;
+    const path = thumbnail ? url.pathname.slice("/thumbnail".length) : url.pathname;
+    const defaultUrl = path.startsWith("/data/")
+      ? normalizeAssetUrl(siteKey, path + url.search)
+      : null;
 
     // Mirrors and thumbnails may use different folders for the same hashed file.
-    const match = url.pathname.match(
+    const match = path.match(
       /^\/data\/[\da-f]{2,3}\/[\da-f]{2}\/([\da-f]{64}\.[a-z0-9]+)$/i
     );
-    if (!match) return { key: url.pathname, url: url.href, preview };
-    const file = match[1];
-    preview ||= `https://img.${site.hostname}/thumbnail/data/${file.slice(0, 2)}/${file.slice(2, 4)}/${file}`;
-    return { key: file, url: url.href, preview };
+    const file = match?.[1];
+    const preview = file && `https://img.${site.hostname}/thumbnail/data/${file.slice(0, 2)}/${file.slice(2, 4)}/${file}`;
+    // Without a hash, keep the URL identity except for download names and temporary signatures.
+    const signed = path.startsWith("/f/");
+    if (signed) {
+      url.searchParams.delete("e");
+      url.searchParams.delete("s");
+    }
+    if (!file) url.searchParams.delete("f");
+    const key = file || (signed ? path + url.search : url.href);
+    return { key, url: source, thumbnail, defaultUrl, preview };
   }
 
   global.ExtensionSites = Object.freeze({

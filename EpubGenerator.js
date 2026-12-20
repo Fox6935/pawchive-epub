@@ -33,16 +33,15 @@ async function fetchWithTimeout(url, options, signal, readResponse) {
   }
 }
 
-function imageMimeType(blob, url) {
-  const type = blob.type.split(";", 1)[0];
-  if (type && type !== "application/octet-stream") return type;
-  const extension = url.split(/[?#]/, 1)[0].split(".").pop().toLowerCase();
-  if (extension === "jpg" || extension === "jpeg") return "image/jpeg";
-  if (extension === "png" || extension === "gif") return "image/" + extension;
-  return type;
+async function imageMimeType(blob) {
+  // A JPEG preview can have both a .png URL and an image/png response header.
+  const [a, b, c, d] = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  if (a === 0xff && b === 0xd8 && c === 0xff) return "image/jpeg";
+  if (a === 0x89 && b === 0x50 && c === 0x4e && d === 0x47) return "image/png";
+  if (a === 0x47 && b === 0x49 && c === 0x46 && d === 0x38) return "image/gif";
 }
 
-async function prepareImage(blob, url, signal) {
+async function prepareImage(blob, signal) {
   const bitmap = await createImageBitmap(blob);
   try {
     signal?.throwIfAborted();
@@ -51,8 +50,8 @@ async function prepareImage(blob, url, signal) {
       throw new Error(`Image exceeds the ${MAX_IMAGE_PIXELS.toLocaleString()} pixel limit.`);
     }
 
-    const mimeType = imageMimeType(blob, url);
-    if (["image/jpeg", "image/png", "image/gif"].includes(mimeType)) {
+    const mimeType = await imageMimeType(blob);
+    if (mimeType) {
       const extension = mimeType === "image/jpeg" ? "jpg" : mimeType.slice(6);
       return { blob, mimeType, extension };
     }
@@ -99,7 +98,7 @@ export async function fetchImage(url, remainingBytes, signal) {
     }
   );
   signal?.throwIfAborted();
-  const { blob, mimeType, extension } = await prepareImage(raw, url, signal);
+  const { blob, mimeType, extension } = await prepareImage(raw, signal);
   signal?.throwIfAborted();
   if (blob.size > remainingBytes) throw new Error("EPUB image budget exceeded.");
   const base64 = await toBase64(blob);
@@ -647,7 +646,6 @@ export class KemonoContentParser {
       }
     }
 
-    this._rewriteImageLinks(doc);
     let contentOut = "";
     for (const node of doc.body.childNodes) {
       contentOut += this.xmlSerializer.serializeToString(node);
@@ -699,21 +697,6 @@ export class KemonoContentParser {
     }
 
     doc.body.appendChild(section);
-  }
-
-  _rewriteImageLinks(doc) {
-    for (const link of doc.querySelectorAll("a[href]")) {
-      const url = ExtensionSites.normalizeAssetUrl(this.siteKey, link.getAttribute("href"));
-      const { key } = ExtensionSites.imageSource(this.siteKey, url);
-      const localPath = this.images.get(this.imageAliases.get(key) || key)?.localPath;
-      if (!localPath) continue;
-      link.setAttribute("href", localPath);
-      if (link.querySelector("img")) continue;
-      if (!link.textContent.trim()) link.textContent = "View Image";
-      else if (/Download/i.test(link.textContent)) {
-        link.textContent = link.textContent.replace(/Download/i, "View");
-      }
-    }
   }
 }
 

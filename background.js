@@ -1,6 +1,33 @@
-if (!globalThis.ExtensionSites && typeof importScripts === "function") {
-  importScripts("siteConfig.js");
-}
+import "./siteConfig.js";
+import { fetchImage } from "./EpubGenerator.js";
+
+// Chrome caps each extension message at 64 MiB, including JSON encoding.
+const IMAGE_CHUNK_SIZE = 16 * 1024 * 1024;
+
+// MV3 content scripts have the page's CORS restrictions. Only fetch files for
+// the sending site, and stop the download when its post dialog is cancelled.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "postImage") return;
+  const site = Object.values(ExtensionSites.sites).find(
+    site => port.sender.url?.startsWith(site.siteOrigin + "/")
+  );
+  const controller = new AbortController();
+  port.onDisconnect.addListener(() => controller.abort());
+  port.onMessage.addListener(async function sendImage({ url, remainingBytes }) {
+    port.onMessage.removeListener(sendImage);
+    try {
+      const href = new URL(url).href;
+      if (!site?.fileUrlPattern.test(href)) throw new Error("Unsupported file URL.");
+      const { base64, ...image } = await fetchImage(href, remainingBytes, controller.signal);
+      for (let i = 0; i < base64.length; i += IMAGE_CHUNK_SIZE) {
+        port.postMessage({ chunk: base64.slice(i, i + IMAGE_CHUNK_SIZE) });
+      }
+      port.postMessage({ image });
+    } catch (error) {
+      if (!controller.signal.aborted) port.postMessage({ error: error.message });
+    }
+  });
+});
 
 function creatorParamsFromUrl(rawUrl) {
   const url = new URL(rawUrl);

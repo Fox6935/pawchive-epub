@@ -81,43 +81,29 @@ function decodeAttachmentName(value) {
   }
 }
 
-function scrapePawchiveAttachments(root = document) {
-  const links = root.querySelectorAll(
-    ".post__files a[download][href], a.post__attachment-link[href]"
+function scrapePostAttachments() {
+  const files = document.querySelectorAll(
+    ".post__files a[href], .post__files img:not(a[href] img), a.post__attachment-link[href]"
   );
   const attachments = [];
-  const seenPaths = new Set();
 
-  for (const link of links) {
-    try {
-      const url = new URL(link.getAttribute("href"), window.location.href);
-      if (
-        url.hostname !== "file.pawchive.pw" ||
-        !url.pathname.startsWith("/data/")
-      ) {
-        continue;
-      }
+  for (const file of files) {
+    const img = file.matches("img") ? file : file.querySelector("img");
+    const lazySrc = img?.getAttribute("data-src");
+    const src = img?.getAttribute("src");
+    const source = [file.getAttribute("href"), lazySrc, src].find(
+      value => value && URL.canParse(value, window.location.href)
+    );
+    if (!source) continue;
+    const url = new URL(source, window.location.href);
 
-      const pathKey = `${url.origin}${url.pathname}`;
-      if (seenPaths.has(pathKey)) continue;
-      seenPaths.add(pathKey);
-
-      const textName = link.textContent.trim().replace(/^Download\s+/i, "");
-      const filename = decodeAttachmentName(
-        link.getAttribute("download") ||
-        url.searchParams.get("f") ||
-        textName ||
-        url.pathname.split("/").pop()
-      );
-      if (!filename) continue;
-
-      attachments.push({
-        name: filename,
-        path: url.href
-      });
-    } catch {
-      // Ignore malformed download links while preserving the rest of the post.
-    }
+    const name = decodeAttachmentName(
+      file.getAttribute("download") ||
+      url.searchParams.get("f") ||
+      file.textContent.trim().replace(/^Download\s+/i, "") ||
+      url.pathname.split("/").pop()
+    );
+    attachments.push({ name, path: url.href, lazySrc, src });
   }
 
   return attachments;
@@ -199,9 +185,6 @@ function scrapeSinglePostData() {
   const pathParams = getServiceAndCreatorIdFromPath(window.location.pathname);
   const postIdMatch = window.location.pathname.match(/post\/([^/]+)/);
   const postId = postIdMatch ? postIdMatch[1] : Date.now().toString();
-  const attachments =
-    site?.key === "pawchive" ? scrapePawchiveAttachments() : [];
-
   return {
     site: site?.key || "kemono",
     service: pathParams ? pathParams.service : 'unknown',
@@ -211,7 +194,7 @@ function scrapeSinglePostData() {
     title,
     published,
     content,
-    attachments,
+    attachments: scrapePostAttachments(),
     _epubComplete: true
   };
 }

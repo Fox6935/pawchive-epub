@@ -120,6 +120,7 @@
     const file = match?.[1];
     const preview = file && `https://img.${site.hostname}/thumbnail/data/${file.slice(0, 2)}/${file.slice(2, 4)}/${file}`;
     // Without a hash, keep the URL identity except for download names and temporary signatures.
+    if (!file && thumbnail) url.href = defaultUrl;
     const signed = path.startsWith("/f/");
     if (signed) {
       url.searchParams.delete("e");

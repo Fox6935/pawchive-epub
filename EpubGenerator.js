@@ -435,11 +435,11 @@ export class KemonoContentParser {
   }
 
   async loadPostImage({ originals, alternatives, previews, inferredPreview }) {
-    // Prefer working originals from any chapter, then previews supplied by the page.
+    // A lazy thumbnail is preferable to an unrelated src such as a loading animation.
     const priority = url => /^https:\/\/[nt]\d+\./.test(url) ? 0 : 1;
     const urls = new Set([...originals].sort((a, b) => priority(a) - priority(b)));
-    for (const url of alternatives) urls.add(url);
     for (const url of previews) urls.add(url);
+    for (const url of alternatives) urls.add(url);
     if (inferredPreview) urls.add(inferredPreview);
     for (const url of urls) {
       try {

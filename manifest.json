@@ -20,8 +20,9 @@
     }
   ],
   "background": {
+    "type": "module",
     "service_worker": "background.js",
-    "scripts": ["siteConfig.js", "background.js"]
+    "scripts": ["background.js"]
   },
   "permissions": ["activeTab"],
   "host_permissions": [
@@ -37,6 +38,7 @@
     {
       "resources": [
         "EpubGenerator.js",
+        "requests.js",
         "completionDialog.js",
         "libs/jszip.min.js"
       ],

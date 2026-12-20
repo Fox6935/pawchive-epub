@@ -1,9 +1,8 @@
+import { fetchImage, fetchWithTimeout } from "./requests.js";
+
 const POSTS_PER_PAGE_FOR_LIST = 50;
 const API_CALL_DELAY = 500;
-const ASSET_FETCH_TIMEOUT_MS = 45_000;
-const MAX_SINGLE_ASSET_BYTES = 50 * 1024 * 1024;
 const MAX_TOTAL_ASSET_BYTES = 250 * 1024 * 1024;
-const MAX_IMAGE_PIXELS = 40_000_000;
 const MAX_POSTS_PER_EPUB = 5_000;
 const MAX_TOTAL_CONTENT_CHARACTERS = 50_000_000;
 
@@ -17,44 +16,28 @@ function throwIfAborted(signal) {
   }
 }
 
-function requestSignal(externalSignal, timeoutMs = ASSET_FETCH_TIMEOUT_MS) {
-  const controller = new AbortController();
-  let timedOut = false;
-  const abortFromExternal = () => controller.abort(
-    externalSignal.reason instanceof Error
-      ? externalSignal.reason
-      : new DOMException("Operation cancelled.", "AbortError")
-  );
-  if (externalSignal?.aborted) abortFromExternal();
-  else externalSignal?.addEventListener("abort", abortFromExternal, { once: true });
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new DOMException("Request timed out.", "TimeoutError"));
-  }, timeoutMs);
-
-  return {
-    signal: controller.signal,
-    didTimeOut: () => timedOut,
-    cleanup() {
-      clearTimeout(timer);
-      externalSignal?.removeEventListener("abort", abortFromExternal);
-    }
-  };
-}
-
-async function fetchWithTimeout(url, options, externalSignal, readResponse) {
-  const request = requestSignal(externalSignal);
+async function fetchPostImage(url, remainingBytes, signal) {
+  throwIfAborted(signal);
+  const port = chrome.runtime.connect({ name: "postImage" });
+  let abort;
   try {
-    const response = await fetch(url, { ...options, signal: request.signal });
-    return await readResponse(response);
-  } catch (error) {
-    if (request.didTimeOut()) {
-      throw new Error(`Request timed out after ${ASSET_FETCH_TIMEOUT_MS / 1000} seconds.`);
-    }
-    throw error;
+    return await new Promise((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+      port.onDisconnect.addListener(() => reject(
+        new Error(chrome.runtime.lastError?.message || "Image request disconnected.")
+      ));
+      const chunks = [];
+      port.onMessage.addListener(({ chunk, image, error }) => {
+        if (error) reject(new Error(error));
+        else if (image) resolve({ ...image, base64: chunks.join("") });
+        else chunks.push(chunk);
+      });
+      port.postMessage({ url, remainingBytes });
+    });
   } finally {
-    request.cleanup();
+    signal?.removeEventListener("abort", abort);
+    port.disconnect();
   }
 }
 
@@ -113,30 +96,6 @@ const HttpClient = {
           );
         }
         return res.json();
-      }
-    );
-  },
-
-  async fetchBlob(siteKey, url, { signal } = {}) {
-    await ensureApiRateLimit(siteKey, signal);
-    return fetchWithTimeout(
-      url,
-      { headers: { Accept: "image/*,*/*;q=0.8" } },
-      signal,
-      async (res) => {
-        if (!res.ok) {
-          throw new Error(`Asset request failed: ${res.status}`);
-        }
-        const declaredSize = Number(res.headers.get("content-length"));
-        if (Number.isFinite(declaredSize) && declaredSize > MAX_SINGLE_ASSET_BYTES) {
-          await res.body?.cancel();
-          throw new Error(`Asset exceeds the ${MAX_SINGLE_ASSET_BYTES / 1024 / 1024} MiB limit.`);
-        }
-        const blob = await res.blob();
-        if (blob.size > MAX_SINGLE_ASSET_BYTES) {
-          throw new Error(`Asset exceeds the ${MAX_SINGLE_ASSET_BYTES / 1024 / 1024} MiB limit.`);
-        }
-        return blob;
       }
     );
   }
@@ -311,15 +270,12 @@ function unwrapElement(element) {
   element.remove();
 }
 
-function sanitizeLink(value, siteOrigin, { image = false } = {}) {
+function sanitizeLink(value, siteOrigin) {
   const source = String(value || "").trim();
   if (!source) return null;
-  if (!image && source.startsWith("#")) return source;
+  if (source.startsWith("#")) return source;
   try {
     const url = new URL(source, `${siteOrigin}/`);
-    if (image) {
-      return ["http:", "https:"].includes(url.protocol) ? url.href : null;
-    }
     return ["http:", "https:", "mailto:"].includes(url.protocol) ? url.href : null;
   } catch {
     return null;
@@ -348,6 +304,7 @@ export function sanitizePostDocument(doc, siteKey) {
     }
 
     const tagAttributes = EPUB_TAG_ATTRIBUTES[tag] || new Set();
+    const lazySrc = tag === "img" && element.getAttribute("data-src");
     for (const attribute of Array.from(element.attributes)) {
       const name = attribute.name.toLowerCase();
       const allowed =
@@ -365,12 +322,11 @@ export function sanitizePostDocument(doc, siteKey) {
       else element.removeAttribute("href");
     }
     if (tag === "img") {
-      const safeSrc = sanitizeLink(
-        element.getAttribute("src"),
-        site.siteOrigin,
-        { image: true }
-      );
-      element.removeAttribute("srcset");
+      const href = element.closest("a[href]")?.getAttribute("href");
+      const linkedImage = site.fileUrlPattern.test(href) && isImageAttachment({ path: href });
+      const safeSrc = (linkedImage && href) ||
+        ExtensionSites.normalizeAssetUrl(siteKey, lazySrc) ||
+        ExtensionSites.normalizeAssetUrl(siteKey, element.getAttribute("src"));
       if (safeSrc) element.setAttribute("src", safeSrc);
       else element.removeAttribute("src");
     }
@@ -378,139 +334,49 @@ export function sanitizePostDocument(doc, siteKey) {
   return doc;
 }
 
-export function buildPawchiveAttachmentUrl(path) {
-  const source = String(path || "").trim();
-  if (!source) return null;
-
-  try {
-    if (/^https?:\/\//i.test(source)) {
-      const url = new URL(source);
-      if (
-        url.hostname === "img.pawchive.pw" &&
-        url.pathname.startsWith("/thumbnail/data/")
-      ) {
-        url.hostname = "file.pawchive.pw";
-        url.pathname = url.pathname.replace(/^\/thumbnail/, "");
-      } else if (url.hostname === "pawchive.pw" && url.pathname.startsWith("/data/")) {
-        url.hostname = "file.pawchive.pw";
-      } else if (
-        url.hostname !== "file.pawchive.pw" ||
-        !url.pathname.startsWith("/data/")
-      ) {
-        return null;
-      }
-      url.hash = "";
-      return url.href;
-    }
-
-    const normalizedPath = source
-      .replace(/\\/g, "/")
-      .replace(/^\/?data\//i, "/");
-    return new URL(
-      `/data${normalizedPath.startsWith("/") ? normalizedPath : `/${normalizedPath}`}`,
-      "https://file.pawchive.pw"
-    ).href;
-  } catch {
-    return null;
-  }
-}
-
 export function isImageAttachment(attachment) {
-  const candidate = String(attachment?.name || attachment?.path || "")
-    .split(/[?#]/, 1)[0]
-    .toLowerCase();
-  return /\.(?:jpe?g|png|gif|webp|bmp|svg)$/.test(candidate);
-}
-
-// IMAGE PROCESSING
-function getMimeType(blob, url) {
-  if (blob.type && blob.type !== 'application/octet-stream') {
-    return blob.type;
-  }
-  let pathname = String(url);
-  try {
-    pathname = new URL(url).pathname;
-  } catch {
-    pathname = pathname.split(/[?#]/, 1)[0];
-  }
-  const ext = pathname.split('.').pop().toLowerCase();
-  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
-  if (ext === 'png') return 'image/png';
-  if (ext === 'gif') return 'image/gif';
-  if (ext === 'svg') return 'image/svg+xml';
-  if (ext === 'webp') return 'image/webp';
-  return 'application/octet-stream';
-}
-
-class AssetBudget {
-  constructor(limit = MAX_TOTAL_ASSET_BYTES) {
-    this.limit = limit;
-    this.used = 0;
-  }
-
-  reserve(size) {
-    if (!Number.isFinite(size) || size < 0) return;
-    if (this.used + size > this.limit) {
-      throw new Error(
-        `EPUB assets exceed the ${Math.round(this.limit / 1024 / 1024)} MiB total limit.`
-      );
-    }
-    this.used += size;
-  }
-
-  release(size) {
-    this.used -= size;
-  }
-}
-
-async function processImageBlob(blob, url, signal) {
-  throwIfAborted(signal);
-  const mime = getMimeType(blob, url);
-  const bitmap = await createImageBitmap(blob);
-  throwIfAborted(signal);
-  const pixelCount = bitmap.width * bitmap.height;
-  if (!Number.isSafeInteger(pixelCount) || pixelCount > MAX_IMAGE_PIXELS) {
-    bitmap.close?.();
-    throw new Error(
-      `Image exceeds the ${MAX_IMAGE_PIXELS.toLocaleString()} pixel limit.`
-    );
-  }
-
-  if (['image/jpeg', 'image/png', 'image/gif'].includes(mime)) {
-    bitmap.close?.();
-    return { blob, mimeType: mime, extension: mime.split('/')[1].replace('jpeg', 'jpg').replace('svg+xml', 'svg') };
-  }
-
-  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    bitmap.close?.();
-    throw new Error("Could not create an image conversion canvas.");
-  }
-  ctx.drawImage(bitmap, 0, 0);
-  bitmap.close?.();
-  const pngBlob = await canvas.convertToBlob({ type: "image/png" });
-  throwIfAborted(signal);
-  
-  return { blob: pngBlob, mimeType: "image/png", extension: "png" };
+  return [attachment.name, attachment.path].some(value =>
+    /\.(?:jpe?g|png|gif|webp|bmp|svg|avif)(?:[?#]|$)/i.test(value)
+  );
 }
 
 // CONTENT PARSER
 export class KemonoContentParser {
-  constructor(siteKey, service, creatorId, progressReporter, {
-    signal,
-    assetBudget
-  } = {}) {
+  constructor(siteKey, service, creatorId, progressReporter, { signal } = {}) {
     this.siteKey = siteKey;
     this.site = ExtensionSites.get(siteKey);
     this.service = service;
     this.creatorId = creatorId;
     this.reportProgress = progressReporter;
     this.signal = signal;
-    this.assetBudget = assetBudget || new AssetBudget();
+    this.remainingAssetBytes = MAX_TOTAL_ASSET_BYTES;
+    this.previewImages = 0;
     this.postCache = new Map();
     this.domParser = new DOMParser(); 
     this.xmlSerializer = new XMLSerializer();
+  }
+
+  async loadImage(url) {
+    await ensureApiRateLimit(this.siteKey, this.signal);
+    const fromPage = globalThis.location?.origin === this.site.siteOrigin;
+    const load = fromPage && this.site.fileUrlPattern.test(url) ? fetchPostImage : fetchImage;
+    const image = await load(url, this.remainingAssetBytes, this.signal);
+    throwIfAborted(this.signal);
+    this.remainingAssetBytes -= image.size;
+    return image;
+  }
+
+  async loadPostImage(url) {
+    try {
+      return await this.loadImage(url);
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      const preview = ExtensionSites.previewUrl(this.siteKey, url);
+      if (!preview) throw error;
+      const image = await this.loadImage(preview);
+      this.previewImages++;
+      return image;
+    }
   }
 
   async fetchPostFullData(postId) {
@@ -529,7 +395,12 @@ export class KemonoContentParser {
       if (!postDetail || !postDetail.id) {
         throw new Error(`Post data for ${postId} is malformed or missing.`);
       }
-      this.postCache.set(postId, postDetail); 
+      if (this.siteKey === "kemono") {
+        // The detail endpoint supplies the original file servers outside post.
+        postDetail.previews = data.previews;
+        postDetail.attachments ??= data.attachments;
+      }
+      this.postCache.set(postId, postDetail);
       return postDetail;
     } catch (error) {
       console.error(`Error fetching post ${postId}:`, error);
@@ -594,21 +465,17 @@ export class KemonoContentParser {
       ? escapePawchiveUnknownTags(rawHtml)
       : rawHtml;
 
-    let doc = this.domParser.parseFromString(htmlForParsing, "text/html");
+    const doc = this.domParser.parseFromString(htmlForParsing, "text/html");
     doc.querySelectorAll(".ad-container").forEach(element => element.remove());
-    doc = sanitizePostDocument(doc, this.siteKey);
+    sanitizePostDocument(doc, this.siteKey);
 
-    if (this.siteKey === "pawchive") {
-      this._appendPawchiveAttachments(
-        doc,
-        postData.attachments,
-        postData.file
-      );
-    }
+    this._appendAttachments(doc, postData);
 
-    const packagedImageByUrl = new Map();
+    const localImages = new Map();
     const imgElements = Array.from(doc.querySelectorAll("img"));
+    let unavailableImages = 0;
     const replaceUnavailableImage = (img) => {
+      unavailableImages++;
       const alt = img.getAttribute("alt") || "";
       const fallback = doc.createElement("span");
       fallback.className = "epub-image-unavailable";
@@ -620,62 +487,35 @@ export class KemonoContentParser {
     for (let i = 0; i < imgElements.length; i++) {
       throwIfAborted(this.signal);
       const img = imgElements[i];
-      const originalSrc = img.getAttribute("src");
-      if (!originalSrc) {
-        replaceUnavailableImage(img);
-        continue;
-      }
-
-      let absoluteSrc = this._normalizeUrl(originalSrc);
+      const absoluteSrc = img.getAttribute("src");
       if (!absoluteSrc) {
         replaceUnavailableImage(img);
         continue;
       }
 
-      const existingImage = packagedImageByUrl.get(absoluteSrc);
-      if (existingImage) {
-        img.setAttribute("src", `../${existingImage.localPathInEpub}`);
+      const key = this._imageKey(absoluteSrc);
+      if (localImages.has(key)) {
+        img.setAttribute("src", localImages.get(key));
         continue;
       }
 
-      let reservedBytes = 0;
       try {
-        const rawBlob = await HttpClient.fetchBlob(this.siteKey, absoluteSrc, {
-          signal: this.signal
-        });
-        this.assetBudget.reserve(rawBlob.size);
-        reservedBytes = rawBlob.size;
-        const { blob, mimeType, extension } = await processImageBlob(
-          rawBlob,
-          absoluteSrc,
-          this.signal
-        );
-        this.assetBudget.reserve(Math.max(0, blob.size - rawBlob.size));
-        this.assetBudget.release(Math.max(0, rawBlob.size - blob.size));
-        reservedBytes = blob.size;
+        const { base64, mimeType, extension } = await this.loadPostImage(absoluteSrc);
         const fileNameInEpub = sanitizeArchiveFilename(
           `inline_${postData.id}_${i}.${extension}`
         );
 
-        const imageInfo = {
-          originalUrl: absoluteSrc,
-          fileNameInEpub,
-          localPathInEpub: `Images/${fileNameInEpub}`,
-          blob,
-          mimeType,
-        };
-        imagesToPackage.push(imageInfo);
-        packagedImageByUrl.set(absoluteSrc, imageInfo);
-
-        img.setAttribute("src", `../Images/${fileNameInEpub}`);
+        const localPath = `../Images/${fileNameInEpub}`;
+        imagesToPackage.push({ fileNameInEpub, base64, mimeType });
+        localImages.set(key, localPath);
+        img.setAttribute("src", localPath);
       } catch (e) {
-        this.assetBudget.release(reservedBytes);
         if (e?.name === "AbortError") throw e;
         replaceUnavailableImage(img);
       }
     }
 
-    doc = this._rewriteAllImageReferences(doc, imagesToPackage);
+    this._rewriteImageLinks(doc, localImages);
 
     let contentOut = "";
     for (let node of doc.body.childNodes) {
@@ -685,35 +525,33 @@ export class KemonoContentParser {
     if (!contentOut) contentOut = "";
     contentOut = contentOut.replace(/ xmlns="http:\/\/www.w3.org\/1999\/xhtml"/g, "");
 
-    return { updatedHtml: contentOut, imagesToPackage };
+    return { updatedHtml: contentOut, imagesToPackage, unavailableImages };
   }
 
-  _normalizeUrl(originalSrc) {
-    return ExtensionSites.normalizeAssetUrl(this.siteKey, originalSrc);
+  _imageKey(url) {
+    // The same file can appear on different mirrors or with a download filename.
+    return this.site.fileUrlPattern.test(url) ? new URL(url).pathname : url;
   }
 
-  _appendPawchiveAttachments(doc, attachments, primaryFile) {
+  _appendAttachments(doc, { file, attachments, previews }) {
     const candidates = [
-      ...(primaryFile && typeof primaryFile === "object" ? [primaryFile] : []),
+      ...(Array.isArray(previews) ? previews.filter(p => p?.type === "thumbnail") : []),
+      file,
       ...(Array.isArray(attachments) ? attachments : [])
     ];
-    const seenUrls = new Set();
-    const validAttachments = candidates
-      .map((attachment) => ({
-        name: String(attachment?.name || "").trim(),
-        url: buildPawchiveAttachmentUrl(attachment?.path)
-      }))
-      .filter((attachment) => {
-        if (
-          !attachment.name ||
-          !attachment.url ||
-          seenUrls.has(attachment.url)
-        ) {
-          return false;
-        }
-        seenUrls.add(attachment.url);
-        return true;
-      });
+    const seenPaths = new Set(Array.from(
+      doc.querySelectorAll("img[src]"), img => this._imageKey(img.getAttribute("src"))
+    ));
+    const validAttachments = [];
+    for (const attachment of candidates) {
+      const url = ExtensionSites.attachmentUrl(this.siteKey, attachment);
+      if (!url) continue;
+      const path = new URL(url).pathname;
+      if (seenPaths.has(path)) continue;
+      seenPaths.add(path);
+      const name = String(attachment.name || "").trim() || path.split("/").pop();
+      validAttachments.push({ name, path, url });
+    }
 
     if (validAttachments.length === 0) return;
 
@@ -758,37 +596,18 @@ export class KemonoContentParser {
     doc.body.appendChild(section);
   }
 
-  _rewriteAllImageReferences(doc, imagesToPackage) {
-    const urlToLocalMap = new Map();
-    imagesToPackage.forEach((imgInfo) => {
-      const chapterPath = `../${imgInfo.localPathInEpub}`;
-      urlToLocalMap.set(imgInfo.originalUrl, chapterPath);
-      try {
-        const partialPath = new URL(imgInfo.originalUrl).pathname;
-        if (partialPath) urlToLocalMap.set(partialPath, chapterPath);
-      } catch {}
-    });
-
-    const rewriteAttr = (el, attr) => {
-        const val = el.getAttribute(attr);
-        if(!val) return;
-        const absVal = this._normalizeUrl(val);
-        if(!absVal) return; 
-
-        if(urlToLocalMap.has(absVal)) el.setAttribute(attr, urlToLocalMap.get(absVal));
-        else if(urlToLocalMap.has(val)) el.setAttribute(attr, urlToLocalMap.get(val));
-    };
-
-    doc.querySelectorAll("img").forEach(img => rewriteAttr(img, "src"));
-    doc.querySelectorAll("a[href]").forEach(a => {
-        rewriteAttr(a, "href");
-        const href = a.getAttribute("href");
-        if(href && href.startsWith("../Images/") && (a.textContent.includes("Download") || !a.textContent.trim())) {
-            a.textContent = a.textContent.replace(/Download/i, "View") || "View Image";
-        }
-    });
-
-    return doc;
+  _rewriteImageLinks(doc, localImages) {
+    for (const link of doc.querySelectorAll("a[href]")) {
+      const url = ExtensionSites.normalizeAssetUrl(this.siteKey, link.getAttribute("href"));
+      const localPath = localImages.get(this._imageKey(url));
+      if (!localPath) continue;
+      link.setAttribute("href", localPath);
+      if (link.querySelector("img")) continue;
+      if (!link.textContent.trim()) link.textContent = "View Image";
+      else if (/Download/i.test(link.textContent)) {
+        link.textContent = link.textContent.replace(/Download/i, "View");
+      }
+    }
   }
 }
 
@@ -881,13 +700,12 @@ export async function generateKemonoEpub(
   const SaverLib = options.saveAs || saveBlobAs;
 
   const parserProgress = (msg) => progressCallback(-1, msg);
-  const assetBudget = new AssetBudget();
   const parser = new KemonoContentParser(
     creatorInfo.site,
     creatorInfo.service,
     creatorInfo.creatorId,
     parserProgress,
-    { signal, assetBudget }
+    { signal }
   );
 
   selectedPostStubs.forEach(stub => {
@@ -916,29 +734,15 @@ img { max-width: 100%; height: auto; }
 .epub-image-unavailable { font-style: italic; color: #666; }
 `);
 
+  let unavailableImages = 0;
   if (options.coverImageUrl) {
-    let reservedBytes = 0;
     try {
-      const rawBlob = await HttpClient.fetchBlob(
-        creatorInfo.site,
-        options.coverImageUrl,
-        { signal }
-      );
-      assetBudget.reserve(rawBlob.size);
-      reservedBytes = rawBlob.size;
-      const { blob, mimeType, extension } = await processImageBlob(
-        rawBlob,
-        options.coverImageUrl,
-        signal
-      );
-      assetBudget.reserve(Math.max(0, blob.size - rawBlob.size));
-      assetBudget.release(Math.max(0, rawBlob.size - blob.size));
-      reservedBytes = blob.size;
-      await packer.addCoverImage(blob, `cover.${extension}`, mimeType);
+      const { base64, mimeType, extension } = await parser.loadImage(options.coverImageUrl);
+      packer.addCoverImage(base64, `cover.${extension}`, mimeType);
       progressCallback(5, "Cover image processed.");
     } catch (e) {
-      assetBudget.release(reservedBytes);
       if (e?.name === "AbortError") throw e;
+      unavailableImages++;
       console.warn("Cover image error:", e);
     }
   }
@@ -1018,9 +822,10 @@ img { max-width: 100%; height: auto; }
       continue;
     }
     const { updatedHtml, imagesToPackage } = processedPost;
+    unavailableImages += processedPost.unavailableImages;
 
     for (const imgInfo of imagesToPackage) {
-      await packer.addImageToManifest(imgInfo);
+      packer.addImageToManifest(imgInfo);
     }
 
     // --- ROBUST FILENAME GENERATION START ---
@@ -1065,7 +870,12 @@ img { max-width: 100%; height: auto; }
   );
   
   SaverLib(epubBlob, fileName);
-  return { processedCount: processedPosts.length, skippedPosts };
+  return {
+    processedCount: processedPosts.length,
+    skippedPosts,
+    unavailableImages,
+    previewImages: parser.previewImages
+  };
 }
 
 // EPUB PACKER
@@ -1097,24 +907,14 @@ class EpubPacker {
       this.manifestItems.push({ id: "css", href: "Styles/stylesheet.css", mediaType: "text/css" });
   }
 
-  async addImageFile(fileNameInEpub, blob) {
-    // Strings avoid JSZip's cross-realm binary type checks in Firefox content scripts.
-    const base64 = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = reader.result;
-        resolve(dataUrl.slice(dataUrl.indexOf(",") + 1));
-      };
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(blob);
-    });
+  addImageFile(fileNameInEpub, base64) {
     this.getImagesFolder().file(fileNameInEpub, base64, { base64: true });
   }
 
-  async addCoverImage(imageBlob, fileNameInEpub, mimeType) {
+  addCoverImage(base64, fileNameInEpub, mimeType) {
     const imageId = "cover-image";
     const imagePath = `Images/${fileNameInEpub}`;
-    await this.addImageFile(fileNameInEpub, imageBlob);
+    this.addImageFile(fileNameInEpub, base64);
     this.manifestItems.push({
       id: imageId,
       href: imagePath,
@@ -1131,10 +931,10 @@ class EpubPacker {
     this.spineOrder.unshift("cover-xhtml");
   }
 
-  async addImageToManifest(imageInfo) {
-    const { blob, fileNameInEpub, mimeType } = imageInfo;
+  addImageToManifest(imageInfo) {
+    const { base64, fileNameInEpub, mimeType } = imageInfo;
     if (this.usedImagePaths.has(fileNameInEpub)) return;
-    await this.addImageFile(fileNameInEpub, blob);
+    this.addImageFile(fileNameInEpub, base64);
     this.usedImagePaths.add(fileNameInEpub);
     
     let imageId = `img-${this.imageIdCounter++}`;

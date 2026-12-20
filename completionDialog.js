@@ -1,4 +1,6 @@
-export function showEpubCompletionDialog({ processedCount, skippedPosts }) {
+export function showEpubCompletionDialog({
+  processedCount, skippedPosts, unavailableImages, previewImages
+}) {
   const host = document.createElement("div");
   const root = host.attachShadow({ mode: "open" });
   const style = document.createElement("style");
@@ -52,6 +54,20 @@ export function showEpubCompletionDialog({ processedCount, skippedPosts }) {
     ? `${processedCount} of ${processedCount + skippedCount} chapters included. Download started.`
     : `${processedCount === 1 ? "1 chapter" : `All ${processedCount} chapters`} included. Download started.`;
   dialog.append(heading, message);
+
+  if (previewImages) {
+    const note = document.createElement("p");
+    note.textContent = previewImages === 1
+      ? "1 image uses a smaller preview."
+      : `${previewImages} images use smaller previews.`;
+    dialog.appendChild(note);
+  }
+
+  if (unavailableImages) {
+    const warning = document.createElement("p");
+    warning.textContent = `${unavailableImages} image${unavailableImages === 1 ? "" : "s"} could not be included.`;
+    dialog.appendChild(warning);
+  }
 
   if (skippedCount) {
     const details = document.createElement("details");
